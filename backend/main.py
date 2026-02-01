@@ -1,10 +1,13 @@
-# ### BACKEND API (FastAPI) ###
+### BACKEND API (FastAPI) ###
 from fastapi import FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from pydantic import BaseModel
 import re
 import time
 import random
+### ML IMPORTS ###
+from sklearn.feature_extraction.text import TfidfVectorizer
+from sklearn.metrics.pairwise import cosine_similarity
 
 app = FastAPI()
 
@@ -53,42 +56,71 @@ TRIGGERS = {
 
 CONFIDENCE_THRESHOLD = 3
 
+# ---------- GREETING RESPONSES ----------
+GREETINGS = [
+    (r"^\s*(hi|hello|hey)(\s+(everyone|everybody|guys|all|there))?\s*[!.]?\s*$",    # greeting by user
+     ["Hi!", "Hey!", "Hello!"]),                                                    # response by AI
+
+    (r"^\s*good\s+morning(\s+(everyone|everybody|guys|all|there))?\s*[!.]?\s*$",
+     ["Good morning!", "Morning!"]),
+
+    (r"^\s*good\s+afternoon(\s+(everyone|everybody|guys|all|there))?\s*[!.]?\s*$",
+     ["Good afternoon!"]),
+
+    (r"^\s*good\s+evening(\s+(everyone|everybody|guys|all|there))?\s*[!.]?\s*$",
+     ["Good evening!"]),
+]
+
 # ---------- Questions for AI to ask ----------
-QUESTION_BANK = {
-    "audience_followup": [
-        "Can you tell us more about that part?",
-        "What happened right after that?",
-        "What was going through your mind in that moment?",
-        "How did you feel when that happened?"
-    ],
-    "evaluation_fear": [
-        "When you say you felt judged, what did you think people were thinking?",
-        "What reaction from others were you most worried about?",
-        "What felt most awkward in that moment?"
-    ],
-    "avoidance": [
-        "What made you decide not to tell anyone at first?",
-        "Was there a moment you wanted to speak up but didn’t?",
-        "What felt too risky about sharing it back then?"
-    ],
-    "somatic": [
-        "Did your body react in any way when you were stressed?",
-        "What did you notice physically when you were anxious?",
-        "Was there a point where it felt like your nerves peaked?"
-    ],
-    "encouraging_reflection": [
-        "What do you think helped you get through it?",
-        "Looking back, what are you proud of?",
-        "What would you want others to understand about that experience?"
-    ],
-    "hesitation": [
-        "Take your time. Which part is hardest to talk about?",
-        "If you’re not sure where to start, what’s the first thing that comes to mind?",
-        "What detail feels most important to mention?"
-    ]
-}
+QUESTIONS = [
+    # general follow-ups
+    {"id": "follow_1", "tags": ["followup"], "text": "Can you tell us more about that part?"},
+    {"id": "follow_2", "tags": ["followup"], "text": "What happened after that?"},
+    {"id": "follow_3", "tags": ["followup"], "text": "What was going through your mind in that moment?"},
+    {"id": "follow_4", "tags": ["followup"], "text": "How did you feel when that happened?"},
+
+    # social evaluation / embarrassment
+    {"id": "eval_1", "tags": ["evaluation_fear"], "text": "What did you think people were thinking about you?"},
+    {"id": "eval_2", "tags": ["evaluation_fear"], "text": "What reaction were you most worried about?"},
+    {"id": "eval_3", "tags": ["evaluation_fear"], "text": "What felt most awkward in that moment?"},
+
+    # avoidance / staying quiet
+    {"id": "avoid_1", "tags": ["avoidance"], "text": "Was there a moment you wanted to speak but held back?"},
+    {"id": "avoid_2", "tags": ["avoidance"], "text": "What made it feel risky to say it out loud?"},
+    {"id": "avoid_3", "tags": ["avoidance"], "text": "What did staying quiet help with in the short term?"},
+
+    # body / nerves
+    {"id": "body_1", "tags": ["somatic"], "text": "What did you notice in your body when you got anxious?"},
+    {"id": "body_2", "tags": ["somatic"], "text": "Did your nerves peak at a certain point?"},
+    {"id": "body_3", "tags": ["somatic"], "text": "What did the anxiety feel like physically?"},
+
+    # reflection
+    {"id": "ref_1", "tags": ["reflection"], "text": "What helped you get through it?"},
+    {"id": "ref_2", "tags": ["reflection"], "text": "Looking back, what are you proud of?"},
+    {"id": "ref_3", "tags": ["reflection"], "text": "What would you want others to understand about that experience?"},
+
+    {"id": "hes_1", "tags": ["hesitation"], "text": "Take your time. Which part is hardest to talk about?"},
+    {"id": "hes_2", "tags": ["hesitation"], "text": "If you’re not sure where to start, what’s the first thing that comes to mind?"},
+    {"id": "hes_3", "tags": ["hesitation"], "text": "What detail feels most important to mention?"},
+]
 
 FILLERS = ["um", "uh", "like", "you know", "kind of", "sort of", "i mean"]
+
+# TF-IDF SETUP
+ML_TEXTS = [q["text"] for q in QUESTIONS]
+
+vectorizer = TfidfVectorizer(
+    lowercase=True,
+    stop_words="english",
+    ngram_range=(1, 2)
+)
+question_matrix = vectorizer.fit_transform(ML_TEXTS)
+
+def pick_ml_question(query_text: str) -> dict:
+    qv = vectorizer.transform([query_text])
+    sims = cosine_similarity(qv, question_matrix)[0]
+    best_idx = int(sims.argmax())
+    return QUESTIONS[best_idx]
 
 class AnalyzeRequest(BaseModel):
     session_id: str | None = None
@@ -113,6 +145,13 @@ def score_category(text: str, patterns: list[tuple[str,int]]) -> int:
 def filler_count(text: str) -> int:
     t = text.lower()
     return sum(t.count(f) for f in FILLERS)
+
+def match_greeting_response(text: str) -> str | None:
+    t = (text or "").strip().lower()
+    for pattern, replies in GREETINGS:
+        if re.match(pattern, t, flags=re.IGNORECASE):
+            return random.choice(replies)
+    return None
 
 def detect_category(text: str) -> tuple[str, int]:
     # safety first
@@ -139,48 +178,43 @@ def health():
 def analyze(req: AnalyzeRequest):
     utter = (req.utterance or "").strip()
 
+    # --- Greeting shortcut ---
+    greet = match_greeting_response(utter)
+    if greet:
+        return AnalyzeResponse(
+            category="greeting",
+            score=0,
+            question=greet,
+            time_sec=req.time_sec
+        )
+
     # Hesitation heuristic (voice-ish cues via transcript + pause gap)
     gap = req.gap_sec or 0.0
     fills = filler_count(utter)
     very_short = len(utter.split()) <= 3
 
-    # Topic detection (simple + explainable)
-    cat, score = detect_category(utter)  # keep your existing detect_category
-
-    # Choose what kind of audience question to ask
+    # If the user seems stuck, force a hesitation-style prompt (not ML)
     if gap >= 2.5 or fills >= 2 or very_short:
-        category = "hesitation"
-        question = random.choice(QUESTION_BANK["hesitation"])
-        score_out = 0
-    else:
-        # Map detected category to audience-style pools
-        if cat == "evaluation_fear":
-            category = "evaluation_fear"
-            question = random.choice(QUESTION_BANK["evaluation_fear"])
-            score_out = score
-        elif cat == "avoidance":
-            category = "avoidance"
-            question = random.choice(QUESTION_BANK["avoidance"])
-            score_out = score
-        elif cat == "somatic":
-            category = "somatic"
-            question = random.choice(QUESTION_BANK["somatic"])
-            score_out = score
-        else:
-            # Story-context friendly defaults
-            # If they’ve reached a “growth” part, ask reflection
-            lower_ctx = (req.recent_context or "").lower()
-            if any(w in lower_ctx for w in ["help", "support", "learned", "improved", "recovered", "managed"]):
-                category = "encouraging_reflection"
-                question = random.choice(QUESTION_BANK["encouraging_reflection"])
-            else:
-                category = "audience_followup"
-                question = random.choice(QUESTION_BANK["audience_followup"])
-            score_out = score
+        hes_q = random.choice([q["text"] for q in QUESTIONS if "hesitation" in q["tags"]])
+        return AnalyzeResponse(
+            category="hesitation",
+            score=0,
+            question=hes_q,
+            time_sec=req.time_sec
+        )
+
+    # Create an ML query from recent context + current utterance
+    context = (req.recent_context or "").strip()
+    utter = (req.utterance or "").strip()
+
+    scenario_hint = "exam recovery, study, grades, pressure, disappointment"
+    ml_query = f"{scenario_hint} {context} {utter}".strip()
+
+    picked = pick_ml_question(ml_query)
 
     return AnalyzeResponse(
-        category=category,
-        score=score_out,
-        question=question,
+        category="ml_retrieval",
+        score=0,
+        question=picked["text"],
         time_sec=req.time_sec
     )
